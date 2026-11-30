@@ -35,6 +35,7 @@ def test_defaults_match_the_spec():
     assert config.thinking_budget == 0
     assert config.local_enabled is True
     assert config.vertexai is False
+    assert config.gemini_cooldown_s == 60.0
 
 
 def test_ask_returns_the_model_reply_and_remembers_it():

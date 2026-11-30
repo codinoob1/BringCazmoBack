@@ -27,8 +27,8 @@ log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 DEFAULT_MODEL = "openai/whisper-base.en"
-MIN_SECONDS = 0.02
-MIN_PEAK = 0.005
+MIN_SECONDS = 0.02 # the room is quit 
+MIN_PEAK = 0.005 #the peak someone is speaking 
 
 #: Hard limits so Whisper can never run away on noise (the "FFFFFF..." bug).
 GENERATE_LIMITS = {"max_new_tokens": 128, "no_repeat_ngram_size": 3}
@@ -46,7 +46,6 @@ _HALLUCINATIONS = {
     "blank audio",
     "silence",
     "bye",
-    "bye bye",
 }
 
 

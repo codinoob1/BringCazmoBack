@@ -4,8 +4,6 @@ No microphone, no torch, no Qt: the mic helpers are fed a fake block stream and
 the router is exercised through ``handle_transcript``.
 """
 
-import time
-
 import numpy as np
 
 from core import personality
@@ -13,8 +11,6 @@ from core.agent import BrainReply
 from core.events import State
 from voice.listener import (
     BLOCK,
-    TurnOutcome,
-    VoiceListener,
     handle_transcript,
     record_until_silence,
     rms,
@@ -163,7 +159,7 @@ def test_agent_is_wake_gated_by_default_but_fast_paths_are_not():
     assert agent.asked == ["open firefox"]
 
 
-def test_followup_window_lets_a_bare_sentence_reach_the_agent():
+def test_conversation_mode_lets_a_bare_sentence_reach_the_agent():
     agent = RecordingAgent()
     out = handle_transcript("open firefox", agent=agent, woken=True)
     assert out.status == "agent"
@@ -189,69 +185,6 @@ def test_local_switch_announcement_comes_from_the_brain_reply():
 
 def test_empty_input():
     assert handle_transcript("   ").status == "empty"
-
-
-class FakeBus:
-    def __init__(self):
-        self.states = []
-        self.said = []
-
-    def set_state(self, state):
-        self.states.append(state)
-
-    def say(self, text):
-        self.said.append(text)
-
-
-class FakeTTS:
-    available = True
-
-    def __init__(self):
-        self.spoken = []
-
-    def speak(self, text):
-        self.spoken.append(text)
-
-
-def test_listener_opens_and_closes_the_followup_window():
-    bus = FakeBus()
-    tts = FakeTTS()
-    listener = VoiceListener(bus, use_agent=False, use_tts=True)
-
-    wake = TurnOutcome(
-        "fast_path",
-        text="cazmo",
-        intent="wake",
-        reply="I'm listening.",
-        state=State.LISTENING,
-    )
-    listener._apply(wake, tts)
-    assert listener.followup_until > time.monotonic()
-    assert bus.said == ["I'm listening."]
-
-    handled = TurnOutcome("agent", text="open firefox", reply="Sure.", state=State.SPEAKING)
-    listener._apply(handled, tts)
-    assert listener.followup_until == 0.0
-
-
-def test_listener_speaks_the_switch_line_as_part_of_one_reply():
-    bus = FakeBus()
-    tts = FakeTTS()
-    listener = VoiceListener(bus, use_agent=False, use_tts=True)
-
-    announcement = personality.random_line("local_fallback")
-    out = TurnOutcome(
-        "agent",
-        text="tell me a joke",
-        reply="Local answer.",
-        announcement=announcement,
-        state=State.SPEAKING,
-    )
-    listener._apply(out, tts)
-
-    expected = f"{announcement} Local answer."
-    assert bus.said == [expected]
-    assert tts.spoken == [expected]
 
 
 # ------------------------------------------------------------------ audio helpers

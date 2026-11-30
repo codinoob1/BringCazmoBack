@@ -23,7 +23,7 @@ def main():
     # Voice, STT, TTS and the LLM all run off the Qt thread and report back
     # only through the bus signals.
 
-    print("Cazmo is ready to listen")
+    print("Cazmo is ready. Say 'Cazmo' to start; say 'Cazmo, go to sleep' to stop.")
     threading.Thread(
         target=run_voice_loop,
         args=(bus,),

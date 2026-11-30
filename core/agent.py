@@ -2,13 +2,14 @@
 
 Design rules taken from the spec:
 
-* Only this module talks to the network. ``ask()`` runs on a worker thread and
-  reports through the :class:`~core.events.Bus`; it never touches Qt widgets.
+* Only this module talks to the network. ``ask()`` and ``stream()`` run on a
+  worker thread and report through the :class:`~core.events.Bus`; they never
+  touch Qt widgets.
 * Gemini 3.x rejects ``temperature``, ``top_p``, ``top_k`` and prefilled model
   turns, so they are never sent. Tone comes from the system prompt in
   :mod:`core.personality`.
 * M3 has no tools yet. The tool seam remains here so M4 can add a registry
-  without changing the listener or the fallback chain.
+  without changing the voice session or the fallback chain.
 * The SDK import is lazy: if ``google-genai`` is missing, the app can still
   fall back to Ollama instead of failing at import time.
 """
@@ -19,6 +20,7 @@ import argparse
 import logging
 import os
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import config as config_module
@@ -26,6 +28,7 @@ from config import (
     DEFAULT_HISTORY_TURNS,
     DEFAULT_MAX_TOOL_ROUNDS,
     DEFAULT_MODEL,
+    GEMINI_COOLDOWN_S,
     GEMINI_FALLBACK_MODEL,
     GEMINI_THINKING_BUDGET,
     GEMINI_TIMEOUT_S,
@@ -65,6 +68,43 @@ class BrainReply:
 
 
 @dataclass(frozen=True, slots=True)
+class BrainStart:
+    """The first chunk is available; ``switched`` means announce the fallback."""
+
+    backend: str
+    switched: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BrainText:
+    """One streamed text chunk from the selected backend."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class BrainDone:
+    """The stream finished.
+
+    ``complete`` is false when a backend failed after producing some text; the
+    session may keep the spoken partial but the agent does not save it as a
+    complete turn.
+    """
+
+    text: str
+    backend: str
+    switched: bool = False
+    complete: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class BrainError:
+    """An unexpected worker failure, surfaced to the session."""
+
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
 class AgentConfig:
     """Everything the agent needs to know; filled from config.py or env."""
 
@@ -75,6 +115,7 @@ class AgentConfig:
     max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
     timeout_s: float = GEMINI_TIMEOUT_S
     thinking_budget: int | None = GEMINI_THINKING_BUDGET
+    gemini_cooldown_s: float = GEMINI_COOLDOWN_S
     vertexai: bool = False
     project: str | None = None
     location: str | None = None
@@ -157,6 +198,10 @@ def load_config() -> AgentConfig:
             first(pick("GEMINI_THINKING_BUDGET", GEMINI_THINKING_BUDGET)),
             GEMINI_THINKING_BUDGET,
         ),
+        gemini_cooldown_s=as_float(
+            first(pick("GEMINI_COOLDOWN_S", GEMINI_COOLDOWN_S)),
+            GEMINI_COOLDOWN_S,
+        ),
         vertexai=as_bool(pick("GEMINI_VERTEXAI", False)),
         project=pick("GOOGLE_CLOUD_PROJECT"),
         location=pick("GOOGLE_CLOUD_LOCATION"),
@@ -195,6 +240,7 @@ class Agent:
         self._history: list[tuple[str, str]] = []
         self._history_loaded = False
         self._local_announced = False
+        self._gemini_down_until = 0.0
 
     # ------------------------------------------------------------------ public API
 
@@ -212,29 +258,48 @@ class Agent:
         self._set_state(State.THINKING)
         failures: list[str] = []
 
-        # 1. Primary Gemini model.
-        try:
-            reply = self._require_reply(self._ask_gemini(text, self.config.model))
-        except Exception as exc:
-            failures.append(f"{self.config.model}: {type(exc).__name__}: {exc}")
-            log.warning("primary %s failed: %s", self.config.model, exc)
-        else:
-            self._local_announced = False
-            log.info("primary %s answered", self.config.model)
-            return self._finish(text, BrainReply(reply, "primary", False))
-
-        # 2. Gemini fallback model, silently.
         fallback = self.config.fallback_model
-        if fallback and fallback != self.config.model:
+        attempted_fallback = False
+        if time.monotonic() < self._gemini_down_until:
+            failures.append("Gemini cooldown active")
+            log.info("Gemini on cool down or gemini is in hot use right now")
+        else:
+            # 1. Primary Gemini model.
             try:
-                reply = self._require_reply(self._ask_gemini(text, fallback))
+                reply = self._require_reply(self._ask_gemini(text, self.config.model))
             except Exception as exc:
-                failures.append(f"{fallback}: {type(exc).__name__}: {exc}")
-                log.warning("fallback %s failed: %s", fallback, exc)
+                failures.append(f"{self.config.model}: {type(exc).__name__}: {exc}")
+                log.warning("primary %s failed: %s", self.config.model, exc)
             else:
+                self._gemini_down_until = 0.0
                 self._local_announced = False
-                log.info("fallback %s answered", fallback)
-                return self._finish(text, BrainReply(reply, "fallback", False))
+                log.info("primary %s answered", self.config.model)
+                return self._finish(text, BrainReply(reply, "primary", False))
+
+            # 2. Gemini fallback model, silently.
+            if fallback and fallback != self.config.model:
+                attempted_fallback = True
+                try:
+                    reply = self._require_reply(self._ask_gemini(text, fallback))
+                except Exception as exc:
+                    failures.append(f"{fallback}: {type(exc).__name__}: {exc}")
+                    log.warning("fallback %s failed: %s", fallback, exc)
+                else:
+                    self._gemini_down_until = 0.0
+                    self._local_announced = False
+                    log.info("fallback %s answered", fallback)
+                    return self._finish(text, BrainReply(reply, "fallback", False))
+
+            if (
+                attempted_fallback
+                and self.config.local_enabled
+                and self.config.gemini_cooldown_s > 0
+            ):
+                self._gemini_down_until = time.monotonic() + self.config.gemini_cooldown_s
+                log.warning(
+                    "both Gemini models failed; cooling down for %.0fs",
+                    self.config.gemini_cooldown_s,
+                )
 
         # 3. Local Ollama model.
         if self.config.local_enabled:
@@ -257,6 +322,143 @@ class Agent:
         self._fail(message)
         reply = personality.random_line("cant_think")
         return self._finish(text, BrainReply(reply, "none", False))
+
+    def stream(self, text: str, *, cancel=None) -> Iterator[BrainStart | BrainText | BrainDone]:
+        """Yield a reply as soon as each model produces text.
+
+        The first chunk decides the backend; a failure after that point does
+        not switch models mid-sentence. ``cancel`` is checked between chunks so
+        barge-in can stop a slow Gemini or Ollama stream without waiting for it
+        to finish. A cancelled stream is not saved to history.
+        """
+        text = (text or "").strip()
+        if not text:
+            yield BrainDone("", "none", False, True)
+            return
+
+        self._set_state(State.THINKING)
+        failures: list[str] = []
+        fallback = self.config.fallback_model
+        attempted_fallback = bool(fallback and fallback != self.config.model)
+
+        if time.monotonic() < self._gemini_down_until:
+            failures.append("Gemini cooldown active")
+            log.info("Gemini cooldown active; using local brain")
+        else:
+            attempts = [(self.config.model, "primary")]
+            if attempted_fallback:
+                attempts.append((fallback, "fallback"))
+
+            for model, backend in attempts:
+                if cancel is not None and cancel.is_set():
+                    return
+                try:
+                    chunks = self._iter_gemini_text(text, model, cancel)
+                    first = next(chunks)
+                except StopIteration:
+                    failures.append(f"{model}: no text")
+                    log.warning("%s returned no text", model)
+                    continue
+                except Exception as exc:
+                    failures.append(f"{model}: {type(exc).__name__}: {exc}")
+                    log.warning("%s failed: %s", model, exc)
+                    continue
+
+                if cancel is not None and cancel.is_set():
+                    return
+                self._gemini_down_until = 0.0
+                self._local_announced = False
+                yield BrainStart(backend, False)
+                full = first
+                yield BrainText(first)
+                try:
+                    for chunk in chunks:
+                        if cancel is not None and cancel.is_set():
+                            return
+                        full += chunk
+                        yield BrainText(chunk)
+                except Exception as exc:
+                    log.warning("%s stream failed after first text: %s", model, exc)
+                    if cancel is not None and cancel.is_set():
+                        return
+                    yield BrainDone(full, backend, False, complete=False)
+                    return
+
+                if cancel is not None and cancel.is_set():
+                    return
+                self._remember(text, full)
+                yield BrainDone(full, backend, False, True)
+                return
+
+            if cancel is not None and cancel.is_set():
+                return
+            if (
+                attempted_fallback
+                and self.config.local_enabled
+                and self.config.gemini_cooldown_s > 0
+            ):
+                self._gemini_down_until = time.monotonic() + self.config.gemini_cooldown_s
+                log.warning(
+                    "both Gemini streams failed; cooling down for %.0fs",
+                    self.config.gemini_cooldown_s,
+                )
+
+        if self.config.local_enabled:
+            switched = not self._local_announced
+            try:
+                chunks = self._iter_local_text(text, cancel)
+                first = next(chunks)
+            except StopIteration:
+                failures.append(f"local {self.config.ollama_model}: no text")
+                log.warning("local %s returned no text", self.config.ollama_model)
+            except Exception as exc:
+                failures.append(
+                    f"local {self.config.ollama_model}: {type(exc).__name__}: {exc}"
+                )
+                log.warning("local %s failed: %s", self.config.ollama_model, exc)
+            else:
+                if cancel is not None and cancel.is_set():
+                    return
+                self._local_announced = True
+                yield BrainStart("local", switched)
+                full = first
+                yield BrainText(first)
+                try:
+                    for chunk in chunks:
+                        if cancel is not None and cancel.is_set():
+                            return
+                        full += chunk
+                        yield BrainText(chunk)
+                except Exception as exc:
+                    log.warning("local stream failed after first text: %s", exc)
+                    if cancel is not None and cancel.is_set():
+                        return
+                    yield BrainDone(full, "local", switched, complete=False)
+                    return
+
+                if cancel is not None and cancel.is_set():
+                    return
+                self._remember(text, full)
+                yield BrainDone(full, "local", switched, True)
+                return
+
+        if cancel is not None and cancel.is_set():
+            return
+        message = "; ".join(failures) or "no brain configured"
+        log.error("all brains failed: %s", message)
+        self._fail(message)
+        canned = personality.random_line("cant_think")
+        self._remember(text, canned)
+        yield BrainStart("none", False)
+        yield BrainText(canned)
+        yield BrainDone(canned, "none", False, True)
+
+    def record_turn(self, user_text: str, reply: str) -> None:
+        """Save a partial reply that the user actually heard before barge-in."""
+        user_text = (user_text or "").strip()
+        reply = (reply or "").strip()
+        if user_text and reply:
+            self._remember(user_text, reply)
 
     def reset_history(self) -> None:
         """Forget the in-memory conversation (does not delete the database)."""
@@ -288,15 +490,7 @@ class Agent:
         client = self._get_client(genai, types)
 
         contents = self._build_contents(types, text)
-        config_kwargs = {"system_instruction": personality.system_prompt()}
-        tools = self._build_tools(types)
-        if tools:
-            config_kwargs["tools"] = tools
-        if self.config.thinking_budget is not None:
-            config_kwargs["thinking_config"] = types.ThinkingConfig(
-                thinking_budget=self.config.thinking_budget
-            )
-        config = types.GenerateContentConfig(**config_kwargs)
+        config = self._generation_config(types, include_tools=True)
 
         response = client.models.generate_content(
             model=model,
@@ -336,6 +530,57 @@ class Agent:
         if not reply:
             raise AgentError(f"{model} returned no text")
         return reply
+
+    def _generation_config(self, types, *, include_tools: bool):
+        """Build Gemini config without the sampling fields 3.x rejects."""
+        config_kwargs = {"system_instruction": personality.system_prompt()}
+        if include_tools:
+            tools = self._build_tools(types)
+            if tools:
+                config_kwargs["tools"] = tools
+        if self.config.thinking_budget is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_budget=self.config.thinking_budget
+            )
+        return types.GenerateContentConfig(**config_kwargs)
+
+    def _iter_gemini_text(self, text: str, model: str, cancel=None):
+        """Yield Gemini text chunks. Tools are intentionally not used in M3."""
+        genai, types = self._import_genai()
+        client = self._get_client(genai, types)
+        contents = self._build_contents(types, text)
+        config = self._generation_config(types, include_tools=False)
+
+        response = client.models.generate_content_stream(
+            model=model,
+            contents=contents,
+            config=config,
+        )
+        for chunk in response:
+            if cancel is not None and cancel.is_set():
+                return
+            chunk_text = getattr(chunk, "text", None)
+            if chunk_text:
+                yield str(chunk_text)
+
+    def _iter_local_text(self, text: str, cancel=None):
+        if self._local is None:
+            from core.local_brain import LocalBrain
+
+            self._local = LocalBrain(
+                url=self.config.ollama_url,
+                model=self.config.ollama_model,
+                timeout_s=self.config.ollama_timeout_s,
+                keep_alive=self.config.ollama_keep_alive,
+                temperature=self.config.ollama_temperature,
+                num_predict=self.config.ollama_num_predict,
+            )
+        yield from self._local.stream(
+            text,
+            system_prompt=personality.system_prompt(),
+            history=self._recent_history(),
+            cancel=cancel,
+        )
 
     def _ask_local(self, text: str) -> str:
         if self._local is None:

@@ -73,17 +73,29 @@ GOOGLE_CLOUD_LOCATION = _env("GOOGLE_CLOUD_LOCATION")
 HISTORY_TURNS = _int("HISTORY_TURNS", 6)
 MAX_TOOL_ROUNDS = _int("MAX_TOOL_ROUNDS", 3)
 
+# -------------------- voice pipeline ------------------
+# Cazmo stays in conversation mode until "go to sleep"; these values control
+# how much audio a single turn can contain and when a pause ends it.
+SILENCE_TAIL_S = _float("SILENCE_TAIL_S", 1.0)
+MAX_UTTERANCE_S = _float("MAX_UTTERANCE_S", 30.0)
+PRE_ROLL_S = _float("PRE_ROLL_S", 0.6)
+BARGE_IN_ONSET_BLOCKS = _int("BARGE_IN_ONSET_BLOCKS", 3)
+AUDIO_DRAIN_S = _float("AUDIO_DRAIN_S", 0.4)
+# After both Gemini models fail, skip them briefly so the next turns go
+# straight to Ollama instead of waiting for the outage again.
+GEMINI_COOLDOWN_S = _float("GEMINI_COOLDOWN_S", 60.0)
+
 # Names kept for the agent module and for existing local code.
-DEFAULT_MODEL = GEMINI_MODEL or "gemini-3.8-flash"
+DEFAULT_MODEL = GEMINI_MODEL or "gemini-3.8-flash" or "gemini-3.5-flash-lite"
 DEFAULT_HISTORY_TURNS = HISTORY_TURNS
 DEFAULT_MAX_TOOL_ROUNDS = MAX_TOOL_ROUNDS
 
 # -------------------- local brain ---------------------
 LOCAL_FALLBACK_ENABLED = _bool("LOCAL_FALLBACK_ENABLED", True)
 OLLAMA_URL = _env("OLLAMA_URL", default="http://127.0.0.1:11434")
-OLLAMA_MODEL = _env("OLLAMA_MODEL", default="gemma4:e4b")
+OLLAMA_MODEL = _env("OLLAMA_MODEL", default="deepseek-r1:8b")
 OLLAMA_TIMEOUT_S = _float("OLLAMA_TIMEOUT_S", 90.0)
 OLLAMA_KEEP_ALIVE = _env("OLLAMA_KEEP_ALIVE", default="10m")
-OLLAMA_NUM_PREDICT = _int("OLLAMA_NUM_PREDICT", 180)
+OLLAMA_NUM_PREDICT = _int("OLLAMA_NUM_PREDICT", 300)
 OLLAMA_TEMPERATURE = _float("OLLAMA_TEMPERATURE", 0.7)
 # ------------------------------------------------------

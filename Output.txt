@@ -22,4 +22,4 @@ Loading weights: 100%|███████████████████�
 KeyboardInterrupt
 Aborted                    (core dumped) python3 main.py
 /home/linuxbrew/.linuxbrew/opt/python@3.15/lib/python3.15/multiprocessing/resource_tracker.py:475: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown: {'/mp-4qbmcg29'}
-  warnings.warn(
+  warnings.warn
