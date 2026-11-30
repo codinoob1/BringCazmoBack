@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
+import threading
 import wave
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -24,8 +27,11 @@ log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 DEFAULT_MODEL = "openai/whisper-base.en"
-MIN_SECONDS = 0.25
+MIN_SECONDS = 0.02
 MIN_PEAK = 0.005
+
+#: Hard limits so Whisper can never run away on noise (the "FFFFFF..." bug).
+GENERATE_LIMITS = {"max_new_tokens": 128, "no_repeat_ngram_size": 3}
 
 #: Whisper is notorious for inventing these on silence or room noise.
 _HALLUCINATIONS = {
@@ -39,6 +45,8 @@ _HALLUCINATIONS = {
     "subscribe to my channel",
     "blank audio",
     "silence",
+    "bye",
+    "bye bye",
 }
 
 
@@ -93,6 +101,19 @@ def _resample(audio: np.ndarray, src: int, dst: int) -> np.ndarray:
     return np.interp(new_x, old_x, audio).astype(np.float32)
 
 
+def looks_degenerate(text: str) -> bool:
+    """True for runaway output: 'FFFFFF...', 'no no no no no no', etc."""
+    t = text.strip()
+    if len(t) > 30:
+        # highly repetitive text compresses to almost nothing
+        if len(zlib.compress(t.encode("utf-8"))) / len(t.encode("utf-8")) < 0.25:
+            return True
+    # same word 6+ times in a row ("you you you you you you")
+    if re.search(r"\b(\w+)(?:\W+\1\b){5,}", t, flags=re.IGNORECASE):
+        return True
+    return False
+
+
 class WhisperSTT:
     """Whisper via ``transformers.pipeline("automatic-speech-recognition")``."""
 
@@ -101,53 +122,64 @@ class WhisperSTT:
         model: str | None = None,
         device: str | None = None,
         language: str | None = None,
-        chunk_length_s: float = 30.0,
+        chunk_length_s: float | None = None,
     ) -> None:
         self.model_name = model or os.getenv("CAZMO_WHISPER_MODEL", DEFAULT_MODEL)
         self.device = device or os.getenv("CAZMO_WHISPER_DEVICE") or None
         self.language = language or os.getenv("CAZMO_WHISPER_LANGUAGE") or None
+        # Commands are a few seconds long. Chunking is "very experimental" for
+        # Whisper in transformers, so it is off unless you ask for it.
         self.chunk_length_s = chunk_length_s
         self._pipe = None
         self._device_used: str | None = None
+        self._load_lock = threading.Lock()
 
     @property
     def ready(self) -> bool:
         return self._pipe is not None
+
+    @property
+    def english_only(self) -> bool:
+        return self.model_name.endswith(".en")
 
     def warmup(self) -> None:
         """Load the model now instead of on the first utterance."""
         self._load()
 
     def _load(self) -> None:
-        if self._pipe is not None:
-            return
-        try:
-            import torch
-        except ImportError as exc:
-            raise STTError(
-                "torch is not installed; run: "
-                ".venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu"
-            ) from exc
-        try:
-            from transformers import pipeline
-        except Exception as exc:  # broken install, missing backend
-            raise STTError(f"transformers is not usable: {exc}") from exc
+        with self._load_lock:  # warmup thread + first utterance must not both load
+            if self._pipe is not None:
+                return
+            try:
+                import torch
+            except ImportError as exc:
+                raise STTError(
+                    "torch is not installed; run: "
+                    ".venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu"
+                ) from exc
+            try:
+                from transformers import pipeline
+            except Exception as exc:  # broken install, missing backend
+                raise STTError(f"transformers is not usable: {exc}") from exc
 
-        device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
-        device_arg = 0 if str(device).startswith("cuda") else -1
-        log.info(
-            "loading Whisper %s on %s (first run downloads ~150 MB)",
-            self.model_name,
-            device,
-        )
-        self._pipe = pipeline(
-            "automatic-speech-recognition",
-            model=self.model_name,
-            device=device_arg,
-            chunk_length_s=self.chunk_length_s,
-        )
-        self._device_used = device
-        log.info("Whisper ready on %s", device)
+            device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+            device_arg = 0 if str(device).startswith("cuda") else -1
+            log.info(
+                "loading Whisper %s on %s (first run downloads ~150 MB)",
+                self.model_name,
+                device,
+            )
+            kwargs = {}
+            if self.chunk_length_s:
+                kwargs["chunk_length_s"] = self.chunk_length_s
+            self._pipe = pipeline(
+                "automatic-speech-recognition",
+                model=self.model_name,
+                device=device_arg,
+                **kwargs,
+            )
+            self._device_used = device
+            log.info("Whisper ready on %s", device)
 
     def transcribe(self, audio: np.ndarray) -> str:
         """Transcribe a 16 kHz mono float32 array. Returns ``""`` for silence."""
@@ -159,17 +191,15 @@ class WhisperSTT:
 
         self._load()
         payload = {"array": audio, "sampling_rate": SAMPLE_RATE}
+        gen = dict(GENERATE_LIMITS)
+        # English-only models (".en") reject language/task and raise ValueError.
+        if self.language and not self.english_only:
+            gen.update(language=self.language, task="transcribe")
         try:
-            if self.language:
-                result = self._pipe(
-                    payload,
-                    generate_kwargs={"language": self.language, "task": "transcribe"},
-                )
-            else:
-                result = self._pipe(payload)
-        except TypeError:
-            # Some transformers builds reject generate_kwargs for .en models.
-            result = self._pipe(payload)
+            result = self._pipe(payload, generate_kwargs=gen)
+        except (TypeError, ValueError):
+            # Some transformers builds reject some kwargs: retry with limits only.
+            result = self._pipe(payload, generate_kwargs=dict(GENERATE_LIMITS))
 
         text = result.get("text", "") if isinstance(result, dict) else str(result)
         return self._clean(text)
@@ -182,5 +212,8 @@ class WhisperSTT:
         text = " ".join(str(text).split()).strip()
         probe = text.strip(" .,!?…-").lower()
         if probe in _HALLUCINATIONS:
+            return ""
+        if looks_degenerate(text):
+            log.warning("dropped runaway transcription (%d chars)", len(text))
             return ""
         return text

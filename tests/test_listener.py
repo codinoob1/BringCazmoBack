@@ -4,12 +4,17 @@ No microphone, no torch, no Qt: the mic helpers are fed a fake block stream and
 the router is exercised through ``handle_transcript``.
 """
 
+import time
+
 import numpy as np
 
 from core import personality
+from core.agent import BrainReply
 from core.events import State
 from voice.listener import (
     BLOCK,
+    TurnOutcome,
+    VoiceListener,
     handle_transcript,
     record_until_silence,
     rms,
@@ -131,8 +136,122 @@ def test_agent_fallback_receives_the_stripped_query():
     assert agent.asked == ["open firefox"]
 
 
+class RecordingAgent:
+    def __init__(self, reply="Sure thing."):
+        self.asked = []
+        self.reply = reply
+
+    def ask(self, text):
+        self.asked.append(text)
+        return self.reply
+
+
+def test_agent_is_wake_gated_by_default_but_fast_paths_are_not():
+    agent = RecordingAgent()
+
+    bare = handle_transcript("open firefox", agent=agent)
+    assert bare.status == "ignored"
+    assert agent.asked == []
+
+    # Fast paths still answer bare: "I'm back" does not need the wake word.
+    fast = handle_transcript("I'm back", agent=agent)
+    assert fast.intent == "im_back"
+    assert fast.reply in personality.LINES["im_back"]
+
+    woke = handle_transcript("Cazmo, open firefox", agent=agent)
+    assert woke.status == "agent"
+    assert agent.asked == ["open firefox"]
+
+
+def test_followup_window_lets_a_bare_sentence_reach_the_agent():
+    agent = RecordingAgent()
+    out = handle_transcript("open firefox", agent=agent, woken=True)
+    assert out.status == "agent"
+    assert agent.asked == ["open firefox"]
+
+
+def test_bare_agent_mode_can_be_enabled_for_development():
+    agent = RecordingAgent()
+    out = handle_transcript("open firefox", agent=agent, agent_requires_wake=False)
+    assert out.status == "agent"
+
+
+def test_local_switch_announcement_comes_from_the_brain_reply():
+    agent = RecordingAgent(BrainReply("Local answer.", "local", True))
+    out = handle_transcript("Cazmo, tell me a joke", agent=agent)
+    assert out.reply == "Local answer."
+    assert out.announcement in personality.LINES["local_fallback"]
+
+    quiet_agent = RecordingAgent(BrainReply("Gemini answer.", "primary", False))
+    out = handle_transcript("Cazmo, tell me a joke", agent=quiet_agent)
+    assert out.announcement is None
+
+
 def test_empty_input():
     assert handle_transcript("   ").status == "empty"
+
+
+class FakeBus:
+    def __init__(self):
+        self.states = []
+        self.said = []
+
+    def set_state(self, state):
+        self.states.append(state)
+
+    def say(self, text):
+        self.said.append(text)
+
+
+class FakeTTS:
+    available = True
+
+    def __init__(self):
+        self.spoken = []
+
+    def speak(self, text):
+        self.spoken.append(text)
+
+
+def test_listener_opens_and_closes_the_followup_window():
+    bus = FakeBus()
+    tts = FakeTTS()
+    listener = VoiceListener(bus, use_agent=False, use_tts=True)
+
+    wake = TurnOutcome(
+        "fast_path",
+        text="cazmo",
+        intent="wake",
+        reply="I'm listening.",
+        state=State.LISTENING,
+    )
+    listener._apply(wake, tts)
+    assert listener.followup_until > time.monotonic()
+    assert bus.said == ["I'm listening."]
+
+    handled = TurnOutcome("agent", text="open firefox", reply="Sure.", state=State.SPEAKING)
+    listener._apply(handled, tts)
+    assert listener.followup_until == 0.0
+
+
+def test_listener_speaks_the_switch_line_as_part_of_one_reply():
+    bus = FakeBus()
+    tts = FakeTTS()
+    listener = VoiceListener(bus, use_agent=False, use_tts=True)
+
+    announcement = personality.random_line("local_fallback")
+    out = TurnOutcome(
+        "agent",
+        text="tell me a joke",
+        reply="Local answer.",
+        announcement=announcement,
+        state=State.SPEAKING,
+    )
+    listener._apply(out, tts)
+
+    expected = f"{announcement} Local answer."
+    assert bus.said == [expected]
+    assert tts.spoken == [expected]
 
 
 # ------------------------------------------------------------------ audio helpers
