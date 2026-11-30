@@ -5,8 +5,8 @@ onnxruntime import leaks into the Qt process. Audio is synthesised to a
 temporary WAV under ``/tmp/opencode``, played with PipeWire's ``pw-play``
 (falling back to ALSA ``aplay``), then deleted -- nothing is kept on disk.
 
-Only :meth:`PiperTTS.speak` is used by the listener, so a different engine
-(e.g. an in-process Piper API) can replace this class without changes there.
+:meth:`PiperTTS.synthesize_to_file` is the seam used by the stoppable speech
+player; :meth:`PiperTTS.speak` remains as the simple blocking helper.
 """
 
 from __future__ import annotations
@@ -63,8 +63,17 @@ class PiperTTS:
         self.length_scale = length_scale or os.getenv("CAZMO_PIPER_LENGTH_SCALE")
 
     @property
+    def can_synthesize(self) -> bool:
+        """True when Piper and the voice model are present.
+
+        Playback is handled by :mod:`voice.playback`, so a missing ``pw-play``
+        does not prevent synthesis.
+        """
+        return bool(self.piper and self.model.exists())
+
+    @property
     def available(self) -> bool:
-        return bool(self.piper and self.player and self.model.exists())
+        return bool(self.can_synthesize and self.player)
 
     def missing(self) -> str:
         """Human-readable list of what still needs installing."""
@@ -77,6 +86,27 @@ class PiperTTS:
             problems.append(f"voice model {self.model}")
         return ", ".join(problems) or "unknown"
 
+    def synthesize_to_file(self, text: str, path: str | Path | None = None) -> Path:
+        """Render ``text`` to a WAV file and return its path.
+
+        The caller owns the file and must remove it. This is deliberately
+        separate from playback so :class:`voice.playback.SpeechPlayer` can
+        launch and stop the player process independently.
+        """
+        text = (text or "").strip()
+        if not text:
+            raise TTSError("cannot synthesise empty text")
+        if not self.can_synthesize:
+            raise TTSError(f"Piper is not ready: {self.missing()}")
+
+        destination = Path(path) if path is not None else Path(self._temp_path())
+        try:
+            self._synthesize(text, str(destination))
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+        return destination
+
     def speak(self, text: str) -> bool:
         """Synthesise and play ``text``. Blocking; call from a worker thread."""
         text = (text or "").strip()
@@ -85,14 +115,13 @@ class PiperTTS:
         if not self.available:
             raise TTSError(f"Piper is not ready: {self.missing()}")
 
-        path = self._temp_path()
+        path = self.synthesize_to_file(text)
         try:
-            self._synthesize(text, path)
-            self._play(path)
+            self._play(str(path))
             return True
         finally:
             try:
-                os.unlink(path)
+                path.unlink()
             except OSError:
                 pass
 

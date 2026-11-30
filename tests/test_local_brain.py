@@ -99,3 +99,62 @@ def test_empty_prompt_is_rejected_without_transport():
         assert "empty prompt" in str(exc)
     else:
         raise AssertionError("an empty prompt should fail")
+
+
+def test_stream_request_shape_and_chunks():
+    calls = []
+
+    def stream_transport(url, payload, timeout):
+        calls.append((url, payload, timeout))
+        yield {"message": {"content": "Hel"}, "done": False}
+        yield {"message": {"content": "lo"}, "done": True}
+
+    brain = LocalBrain(
+        model="gemma4:e4b",
+        keep_alive="10m",
+        num_predict=120,
+        stream_transport=stream_transport,
+    )
+    chunks = list(
+        brain.stream(
+            "what's up?",
+            system_prompt="You are Cazmo.",
+            history=[("hello", "hi")],
+        )
+    )
+
+    assert chunks == ["Hel", "lo"]
+    url, payload, timeout = calls[0]
+    assert url == "http://127.0.0.1:11434/api/chat"
+    assert timeout == 90.0
+    assert payload["stream"] is True
+    assert payload["think"] is False
+    assert payload["messages"][-1] == {"role": "user", "content": "what's up?"}
+
+
+def test_stream_retries_without_think_before_any_text():
+    calls = []
+
+    def stream_transport(url, payload, timeout):
+        calls.append(payload)
+        if len(calls) == 1:
+            raise LocalBrainError("Ollama HTTP 400: unknown field think")
+        yield {"message": {"content": "ok"}, "done": True}
+
+    brain = LocalBrain(stream_transport=stream_transport)
+    assert list(brain.stream("hello", system_prompt="sys")) == ["ok"]
+    assert len(calls) == 2
+    assert "think" not in calls[1]
+
+
+def test_stream_without_text_is_an_error():
+    def stream_transport(url, payload, timeout):
+        yield {"done": True}
+
+    brain = LocalBrain(stream_transport=stream_transport)
+    try:
+        list(brain.stream("hello", system_prompt="sys"))
+    except LocalBrainError as exc:
+        assert "no text" in str(exc)
+    else:
+        raise AssertionError("an empty local stream should fail")

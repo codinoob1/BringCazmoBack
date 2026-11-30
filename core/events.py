@@ -38,6 +38,8 @@ class Bus(QObject):
     * ``user_text``     -- the transcript that produced the reply.
     * ``reply_text``    -- the final spoken reply (log it, speak it).
     * ``tool_invoked``  -- ``(name, args)`` for every whitelisted tool call.
+    * ``interrupted``   -- barge-in reason; the overlay can react without
+      knowing anything about the voice threads.
     * ``error``         -- human-readable text, never a traceback.
     """
 
@@ -45,6 +47,7 @@ class Bus(QObject):
     user_text = pyqtSignal(str)
     reply_text = pyqtSignal(str)
     tool_invoked = pyqtSignal(str, dict)
+    interrupted = pyqtSignal(str)
     error = pyqtSignal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -73,6 +76,10 @@ class Bus(QObject):
     def tool_used(self, name: str, args: dict | None = None) -> None:
         """Publish that a whitelisted tool ran."""
         self.tool_invoked.emit(str(name), dict(args or {}))
+
+    def interrupt(self, reason: str = "barge-in") -> None:
+        """Publish that the current reply was cut off."""
+        self.interrupted.emit(str(reason))
 
     def fail(self, message: str) -> None:
         """Publish a recoverable error without crashing the app."""
