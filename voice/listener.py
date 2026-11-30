@@ -266,6 +266,7 @@ class TurnOutcome:
     text: str = ""
     intent: str | None = None
     reply: str | None = None
+    announcement: str | None = None
     state: State | None = None
     quiet_seconds: int = 0
 
@@ -274,17 +275,25 @@ def handle_transcript(
     text: str,
     *,
     require_wake: bool = False,
+    agent_requires_wake: bool = True,
+    woken: bool | None = None,
     agent=None,
     quiet_until: float = 0.0,
     now: float | None = None,
 ) -> TurnOutcome:
-    """Turn one transcript into an outcome. Pure: no mic, no Qt, no network."""
+    """Turn one transcript into an outcome. Pure: no mic, no Qt, no network.
+
+    Fast paths stay bare: "I'm back" never needs the wake word. The brain and
+    local model require "Cazmo ..." unless ``woken`` is set by the 8-second
+    follow-up window (or by a future openWakeWord detector).
+    """
     normal = router.normalize(text)
     if not normal:
         return TurnOutcome("empty")
 
     woke, remainder = strip_wake(text)
-    if require_wake and not woke:
+    effective_woken = woke or bool(woken)
+    if require_wake and not effective_woken:
         return TurnOutcome("ignored", text=normal)
 
     query = remainder if woke else normal
@@ -315,13 +324,22 @@ def handle_transcript(
     if moment < quiet_until:
         return TurnOutcome("quiet", text=normal)
 
-    if agent is None:
+    if agent is None or (agent_requires_wake and not effective_woken):
         return TurnOutcome("ignored", text=normal)
 
-    reply = agent.ask(query)
+    answer = agent.ask(query)
+    reply = str(getattr(answer, "text", answer) or "").strip()
     if not reply:
         return TurnOutcome("ignored", text=normal)
-    return TurnOutcome("agent", text=normal, reply=reply, state=State.SPEAKING)
+    switched = bool(getattr(answer, "switched", False))
+    announcement = personality.random_line("local_fallback") if switched else None
+    return TurnOutcome(
+        "agent",
+        text=normal,
+        reply=reply,
+        announcement=announcement,
+        state=State.SPEAKING,
+    )
 
 
 # --------------------------------------------------------------------- listener
@@ -338,6 +356,8 @@ class VoiceListener:
         use_agent: bool = True,
         use_tts: bool = True,
         require_wake: bool = False,
+        agent_requires_wake: bool = True,
+        followup_s: float = 8.0,
         threshold: float | None = None,
         silence_s: float = 0.5,
         max_s: float = 12.0,
@@ -353,6 +373,8 @@ class VoiceListener:
         self.use_agent = use_agent
         self.use_tts = use_tts
         self.require_wake = require_wake
+        self.agent_requires_wake = agent_requires_wake
+        self.followup_s = followup_s
         self.threshold = threshold
         self.silence_s = silence_s
         self.max_s = max_s
@@ -361,6 +383,7 @@ class VoiceListener:
         self.language = language
         self.mic_target = mic_target
         self.quiet_until = 0.0
+        self.followup_until = 0.0
         self._stop = threading.Event()
         self._warned_tts = False
 
@@ -420,8 +443,10 @@ class VoiceListener:
             else:
                 drain(mic)
             log.info(
-                "listening (require_wake=%s, model=%s)",
+                "listening (require_wake=%s, agent_requires_wake=%s, followup=%.1fs, model=%s)",
                 self.require_wake,
+                self.agent_requires_wake,
+                self.followup_s,
                 getattr(stt, "model_name", "?"),
             )
             while not self._stop.is_set():
@@ -455,6 +480,8 @@ class VoiceListener:
                 outcome = handle_transcript(
                     text,
                     require_wake=self.require_wake,
+                    agent_requires_wake=self.agent_requires_wake,
+                    woken=time.monotonic() < self.followup_until,
                     agent=self._get_agent(),
                     quiet_until=self.quiet_until,
                 )
@@ -476,6 +503,14 @@ class VoiceListener:
             log.info("quiet mode, ignored: %s", outcome.text)
             return
 
+        # A wake-only greeting opens a short window where the next sentence
+        # does not need the wake word. Any handled turn closes it again.
+        if outcome.status == "fast_path" and outcome.intent == "wake":
+            self.followup_until = time.monotonic() + self.followup_s
+            log.info("follow-up window open for %.1f s", self.followup_s)
+        elif outcome.status in {"fast_path", "agent"}:
+            self.followup_until = 0.0
+
         if outcome.quiet_seconds:
             self.quiet_until = time.monotonic() + outcome.quiet_seconds
             log.info("quiet for %d s", outcome.quiet_seconds)
@@ -485,8 +520,12 @@ class VoiceListener:
         if not outcome.reply:
             return
 
-        self.bus.say(outcome.reply)
-        self._speak(outcome.reply, state, tts)
+        spoken = outcome.reply
+        if outcome.announcement:
+            spoken = f"{outcome.announcement} {spoken}".strip()
+            log.info("local fallback announced")
+        self.bus.say(spoken)
+        self._speak(spoken, state, tts)
 
     def _speak(self, text: str, final_state: State, tts) -> None:
         if tts is None or not tts.available:
@@ -547,7 +586,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="Hugging Face Whisper model id")
     parser.add_argument("--device", help="cpu or cuda (default: auto)")
     parser.add_argument("--language", help="force a language for multilingual models")
-    parser.add_argument("--require-wake", action="store_true", help='only act on "Cazmo ..."')
+    parser.add_argument("--require-wake", action="store_true", help='strict mode: only act on "Cazmo ..."')
+    parser.add_argument(
+        "--bare-agent",
+        action="store_true",
+        help="development mode: let the brain answer without the wake word",
+    )
+    parser.add_argument(
+        "--followup",
+        type=float,
+        default=8.0,
+        help="seconds after a wake-only greeting where the brain still listens (default: 8)",
+    )
     parser.add_argument("--no-tts", action="store_true", help="do not speak replies")
     parser.add_argument("--no-agent", action="store_true", help="router phrases only, no Gemini")
     parser.add_argument("--threshold", type=float, help="speech threshold (default: calibrated)")
@@ -563,7 +613,13 @@ def main(argv: list[str] | None = None) -> int:
         stt = WhisperSTT(model=args.model, device=args.device, language=args.language)
         text = stt.transcribe(load_audio(args.wav))
         print(f"heard: {text!r}")
-        print(handle_transcript(text, require_wake=args.require_wake))
+        print(
+            handle_transcript(
+                text,
+                require_wake=args.require_wake,
+                agent_requires_wake=not args.bare_agent,
+            )
+        )
         return 0
 
     from core.events import Bus
@@ -577,6 +633,8 @@ def main(argv: list[str] | None = None) -> int:
         use_tts=not args.no_tts,
         use_agent=not args.no_agent,
         require_wake=args.require_wake,
+        agent_requires_wake=not args.bare_agent,
+        followup_s=args.followup,
         model=args.model,
         device=args.device,
         language=args.language,
