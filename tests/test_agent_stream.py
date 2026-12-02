@@ -46,18 +46,20 @@ def test_primary_stream_emits_start_text_and_done():
 def test_fallback_is_used_only_before_the_first_chunk():
     calls = []
 
+    agent = make_agent(fallback_model="gemini-3.6-flash", local_enabled=False)
+    primary = agent.config.model
+
     def fake(text, model, cancel=None):
         calls.append(model)
-        if model == "gemini-3.8-flash":
+        if model == primary:
             raise AgentError("503")
         yield "fallback"
 
-    agent = make_agent(fallback_model="gemini-3.6-flash", local_enabled=False)
     agent._iter_gemini_text = fake
 
     events = list(agent.stream("hi"))
 
-    assert calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
+    assert calls == [primary, "gemini-3.6-flash"]
     assert events[0].backend == "fallback"
     assert events[-1].text == "fallback"
 
@@ -76,7 +78,7 @@ def test_failure_after_first_chunk_does_not_switch_mid_sentence():
 
     events = list(agent.stream("hi"))
 
-    assert calls == ["gemini-3.8-flash"]
+    assert calls == [agent.config.model]
     assert isinstance(events[-1], BrainDone)
     assert events[-1].complete is False
     assert events[-1].text == "partial"
@@ -127,7 +129,7 @@ def test_both_gemini_failures_start_a_cooldown():
     list(agent.stream("two"))
 
     # The second turn skipped both Gemini models because of the cooldown.
-    assert calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
+    assert calls == [agent.config.model, "gemini-3.6-flash"]
     assert agent._gemini_down_until > 0
 
 
@@ -145,3 +147,128 @@ def test_record_turn_saves_a_spoken_partial():
     agent = make_agent()
     agent.record_turn("hello", "partial answer")
     assert agent._db.saved == [("hello", "partial answer")]
+
+
+class FakeToolBus:
+    def __init__(self):
+        self.states = []
+        self.tools = []
+        self.errors = []
+
+    def set_state(self, state):
+        self.states.append(state)
+
+    def tool_used(self, name, args=None):
+        self.tools.append((name, dict(args or {})))
+
+    def error(self, message):
+        self.errors.append(message)
+
+
+class FakeToolRegistry:
+    def __init__(self, call, result):
+        self.call = call
+        self.result = result
+        self.dispatched = []
+
+    def parse_command(self, text):
+        return self.call
+
+    def dispatch(self, name, args):
+        self.dispatched.append((name, dict(args)))
+        return self.result
+
+
+class FakeToolCall:
+    def __init__(self, name, args):
+        self.name = name
+        self.args = args
+
+
+def test_explicit_app_command_skips_the_model():
+    bus = FakeToolBus()
+    tool = FakeToolCall("open_app", {"name": "firefox"})
+    registry = FakeToolRegistry(tool, "Opening Firefox.")
+    agent = Agent(
+        config=AgentConfig(api_key="test-key", fallback_model=None, local_enabled=False),
+        bus=bus,
+        db=FakeDb(),
+        registry=registry,
+    )
+    model_calls = []
+    agent._iter_gemini_text = lambda *args, **kwargs: (
+        model_calls.append(args) or iter(())
+    )
+
+    events = list(agent.stream("open firefox"))
+
+    assert model_calls == []
+    assert isinstance(events[0], BrainStart)
+    assert events[0].backend == "tool"
+    assert [event.text for event in events if isinstance(event, BrainText)] == [
+        "Opening Firefox."
+    ]
+    assert events[-1].backend == "tool"
+    assert agent._db.saved == [("open firefox", "Opening Firefox.")]
+    assert bus.tools == [("open_app", {"name": "firefox"})]
+
+
+def test_search_results_are_injected_into_the_gemini_prompt():
+    bus = FakeToolBus()
+    tool = FakeToolCall("search_web", {"query": "pasta"})
+    registry = FakeToolRegistry(tool, 'Web results for "pasta":\n1. A recipe.')
+    agent = Agent(
+        config=AgentConfig(api_key="test-key", fallback_model=None, local_enabled=False),
+        bus=bus,
+        db=FakeDb(),
+        registry=registry,
+    )
+    prompts = []
+
+    def fake_gemini(text, model, cancel=None):
+        prompts.append(text)
+        yield "Try the recipe."
+
+    agent._iter_gemini_text = fake_gemini
+
+    events = list(agent.stream("search for pasta"))
+
+    assert "A web search tool returned these results" in prompts[0]
+    assert "1. A recipe." in prompts[0]
+    assert events[-1].text == "Try the recipe."
+    assert agent._db.saved == [("search for pasta", "Try the recipe.")]
+    assert bus.tools == [("search_web", {"query": "pasta"})]
+
+
+def test_search_results_are_injected_into_the_local_prompt():
+    bus = FakeToolBus()
+    tool = FakeToolCall("search_web", {"query": "pasta"})
+    registry = FakeToolRegistry(tool, 'Web results for "pasta":\n1. A recipe.')
+    agent = Agent(
+        config=AgentConfig(
+            api_key="test-key",
+            fallback_model=None,
+            local_enabled=True,
+        ),
+        bus=bus,
+        db=FakeDb(),
+        registry=registry,
+    )
+    agent._iter_gemini_text = lambda text, model, cancel=None: (_ for _ in ()).throw(
+        AgentError("down")
+    )
+    prompts = []
+
+    def fake_local(text, cancel=None):
+        prompts.append(text)
+        yield "Local recipe answer."
+
+    agent._iter_local_text = fake_local
+
+    events = list(agent.stream("search for pasta"))
+
+    assert "A web search tool returned these results" in prompts[0]
+    assert "1. A recipe." in prompts[0]
+    assert events[0].backend == "local"
+    assert events[-1].text == "Local recipe answer."
+    assert agent._db.saved == [("search for pasta", "Local recipe answer.")]

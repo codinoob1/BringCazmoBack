@@ -1,5 +1,7 @@
 """Tests for the brain that do not need the network or a live Ollama."""
 
+import config as config_module
+
 from core import personality
 from core.agent import Agent, AgentConfig, AgentError, BrainReply
 from core.events import Bus, State
@@ -28,14 +30,53 @@ def fail(text, model=None):
 
 def test_defaults_match_the_spec():
     config = AgentConfig()
-    assert config.model == "gemini-3.8-flash"
-    assert config.fallback_model == "gemini-3.6-flash"
+    assert config.model == config_module.DEFAULT_MODEL
+    assert config.fallback_model == config_module.GEMINI_FALLBACK_MODEL
     assert config.history_turns == 6
     assert config.timeout_s == 10.0
     assert config.thinking_budget == 0
     assert config.local_enabled is True
     assert config.vertexai is False
     assert config.gemini_cooldown_s == 60.0
+
+
+class FakeThinkingConfig:
+    def __init__(self, thinking_budget):
+        self.thinking_budget = thinking_budget
+
+
+class FakeGenerateContentConfig:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+
+class FakeTypes:
+    ThinkingConfig = FakeThinkingConfig
+    GenerateContentConfig = FakeGenerateContentConfig
+
+
+def test_flash_lite_omits_the_thinking_budget():
+    agent = make_agent(model="gemini-3.5-flash-lite", thinking_budget=0)
+
+    config = agent._generation_config(
+        FakeTypes,
+        include_tools=False,
+        model="gemini-3.5-flash-lite",
+    )
+
+    assert "thinking_config" not in config.kwargs
+
+
+def test_non_lite_models_keep_thinking_budget_zero():
+    agent = make_agent(model="gemini-3.6-flash", thinking_budget=0)
+
+    config = agent._generation_config(
+        FakeTypes,
+        include_tools=False,
+        model="gemini-3.6-flash",
+    )
+
+    assert config.kwargs["thinking_config"].thinking_budget == 0
 
 
 def test_ask_returns_the_model_reply_and_remembers_it():
@@ -87,18 +128,20 @@ def test_failures_are_published_on_the_bus_once():
 def test_fallback_model_is_tried_when_primary_fails():
     calls = []
 
+    agent = make_agent(fallback_model="gemini-3.6-flash", local_enabled=False)
+    primary = agent.config.model
+
     def fake(text, model=None):
         calls.append(model)
-        if model == "gemini-3.8-flash":
+        if model == primary:
             raise AgentError("503 UNAVAILABLE")
         return "fallback answer"
 
-    agent = make_agent(fallback_model="gemini-3.6-flash", local_enabled=False)
     agent._ask_gemini = fake  # type: ignore[method-assign]
 
     reply = agent.ask("hello")
 
-    assert calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
+    assert calls == [primary, "gemini-3.6-flash"]
     assert reply.text == "fallback answer"
     assert reply.backend == "fallback"
     assert reply.switched is False
@@ -166,5 +209,34 @@ def test_empty_input_is_ignored():
 
 def test_tool_dispatch_degrades_without_a_registry():
     agent = make_agent()
+    agent._load_registry = lambda: None
     reply = agent._dispatch("open_app", {"name": "firefox"})
     assert reply in personality.LINES["tool_failed"]
+
+
+def test_ask_runs_an_explicit_tool_without_a_model():
+    class Call:
+        name = "open_app"
+        args = {"name": "firefox"}
+
+    class Registry:
+        def parse_command(self, text):
+            return Call()
+
+        def dispatch(self, name, args):
+            return "Opening Firefox."
+
+    agent = Agent(
+        config=AgentConfig(
+            api_key="test-key",
+            fallback_model=None,
+            local_enabled=False,
+        ),
+        registry=Registry(),
+    )
+    agent._ask_gemini = fail  # type: ignore[method-assign]
+
+    reply = agent.ask("open firefox")
+
+    assert reply.text == "Opening Firefox."
+    assert reply.backend == "tool"
