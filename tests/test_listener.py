@@ -142,10 +142,10 @@ class RecordingAgent:
         return self.reply
 
 
-def test_agent_is_wake_gated_by_default_but_fast_paths_are_not():
+def test_ordinary_speech_is_wake_gated_but_tools_and_fast_paths_are_not():
     agent = RecordingAgent()
 
-    bare = handle_transcript("open firefox", agent=agent)
+    bare = handle_transcript("what's the weather", agent=agent)
     assert bare.status == "ignored"
     assert agent.asked == []
 
@@ -154,9 +154,14 @@ def test_agent_is_wake_gated_by_default_but_fast_paths_are_not():
     assert fast.intent == "im_back"
     assert fast.reply in personality.LINES["im_back"]
 
+    # Explicit tool commands are one-shot fast paths too.
+    tool = handle_transcript("open firefox", agent=agent)
+    assert tool.status == "agent"
+    assert agent.asked == ["open firefox"]
+
     woke = handle_transcript("Cazmo, open firefox", agent=agent)
     assert woke.status == "agent"
-    assert agent.asked == ["open firefox"]
+    assert agent.asked == ["open firefox", "open firefox"]
 
 
 def test_conversation_mode_lets_a_bare_sentence_reach_the_agent():

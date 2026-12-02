@@ -18,6 +18,18 @@ def test_bare_speech_is_ignored_until_conversation_is_active():
     assert plan.query is None
 
 
+def test_explicit_tool_commands_stay_bare():
+    open_plan = plan_turn("open Firefox")
+    assert open_plan.status == "agent"
+    assert open_plan.query == "open firefox"
+    assert open_plan.intent == "open_app"
+
+    search_plan = plan_turn("search for pasta")
+    assert search_plan.status == "agent"
+    assert search_plan.query == "search for pasta"
+    assert search_plan.intent == "search_web"
+
+
 def test_bare_speech_reaches_the_agent_in_conversation_mode():
     plan = plan_turn("what's the weather", woken=True)
     assert plan.status == "agent"

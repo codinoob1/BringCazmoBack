@@ -43,6 +43,10 @@ class LocalBrainError(RuntimeError):
     """Ollama is unavailable, the model is missing, or the reply is empty."""
 
 
+class Pre_load_modelError(RuntimeError):
+    """Pre model the model """
+
+
 class LocalBrain:
     """Small synchronous client for one local Ollama model."""
 

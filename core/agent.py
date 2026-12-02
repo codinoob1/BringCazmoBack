@@ -2,14 +2,14 @@
 
 Design rules taken from the spec:
 
-* Only this module talks to the network. ``ask()`` and ``stream()`` run on a
-  worker thread and report through the :class:`~core.events.Bus`; they never
-  touch Qt widgets.
+* Brain calls and web search run on a worker thread and report through the
+  :class:`~core.events.Bus`; they never touch Qt widgets.
 * Gemini 3.x rejects ``temperature``, ``top_p``, ``top_k`` and prefilled model
   turns, so they are never sent. Tone comes from the system prompt in
   :mod:`core.personality`.
-* M3 has no tools yet. The tool seam remains here so M4 can add a registry
-  without changing the voice session or the fallback chain.
+* Explicit tool commands are executed before the model chain. That keeps app
+  opening fast and lets the local model use web results even when Gemini is
+  unavailable.
 * The SDK import is lazy: if ``google-genai`` is missing, the app can still
   fall back to Ollama instead of failing at import time.
 """
@@ -57,9 +57,9 @@ class AgentError(RuntimeError):
 class BrainReply:
     """One answer plus where it came from.
 
-    ``backend`` is ``"primary"``, ``"fallback"``, ``"local"`` or ``"none"``.
-    ``switched`` is true only on the first local answer of an outage, so the
-    listener can say the switch line exactly once.
+    ``backend`` is ``"primary"``, ``"fallback"``, ``"local"``, ``"tool"`` or
+    ``"none"``. ``switched`` is true only on the first local answer of an
+    outage, so the listener can say the switch line exactly once.
     """
 
     text: str
@@ -69,7 +69,11 @@ class BrainReply:
 
 @dataclass(frozen=True, slots=True)
 class BrainStart:
-    """The first chunk is available; ``switched`` means announce the fallback."""
+    """The first chunk is available; ``switched`` means announce the fallback.
+
+    ``backend`` may also be ``"tool"`` when an explicit app or URL command was
+    handled without asking a model.
+    """
 
     backend: str
     switched: bool = False
@@ -256,6 +260,11 @@ class Agent:
             return BrainReply("", "none", False)
 
         self._set_state(State.THINKING)
+        user_text = text
+        prompt, direct_reply = self._prepare_turn(text)
+        if direct_reply is not None:
+            return self._finish(user_text, BrainReply(direct_reply, "tool", False))
+        text = prompt
         failures: list[str] = []
 
         fallback = self.config.fallback_model
@@ -274,7 +283,7 @@ class Agent:
                 self._gemini_down_until = 0.0
                 self._local_announced = False
                 log.info("primary %s answered", self.config.model)
-                return self._finish(text, BrainReply(reply, "primary", False))
+                return self._finish(user_text, BrainReply(reply, "primary", False))
 
             # 2. Gemini fallback model, silently.
             if fallback and fallback != self.config.model:
@@ -288,7 +297,7 @@ class Agent:
                     self._gemini_down_until = 0.0
                     self._local_announced = False
                     log.info("fallback %s answered", fallback)
-                    return self._finish(text, BrainReply(reply, "fallback", False))
+                    return self._finish(user_text, BrainReply(reply, "fallback", False))
 
             if (
                 attempted_fallback
@@ -314,14 +323,14 @@ class Agent:
                 switched = not self._local_announced
                 self._local_announced = True
                 log.info("local %s answered (announce switch: %s)", self.config.ollama_model, switched)
-                return self._finish(text, BrainReply(reply, "local", switched))
+                return self._finish(user_text, BrainReply(reply, "local", switched))
 
         # 4. Canned line.
         message = "; ".join(failures) or "no brain configured"
         log.error("all brains failed: %s", message)
         self._fail(message)
         reply = personality.random_line("cant_think")
-        return self._finish(text, BrainReply(reply, "none", False))
+        return self._finish(user_text, BrainReply(reply, "none", False))
 
     def stream(self, text: str, *, cancel=None) -> Iterator[BrainStart | BrainText | BrainDone]:
         """Yield a reply as soon as each model produces text.
@@ -337,6 +346,21 @@ class Agent:
             return
 
         self._set_state(State.THINKING)
+        user_text = text
+        prompt, direct_reply = self._prepare_turn(text)
+        if direct_reply is not None:
+            if cancel is not None and cancel.is_set():
+                return
+            yield BrainStart("tool", False)
+            if cancel is not None and cancel.is_set():
+                return
+            yield BrainText(direct_reply)
+            if cancel is not None and cancel.is_set():
+                return
+            self._remember(user_text, direct_reply)
+            yield BrainDone(direct_reply, "tool", False, True)
+            return
+        text = prompt
         failures: list[str] = []
         fallback = self.config.fallback_model
         attempted_fallback = bool(fallback and fallback != self.config.model)
@@ -386,7 +410,7 @@ class Agent:
 
                 if cancel is not None and cancel.is_set():
                     return
-                self._remember(text, full)
+                self._remember(user_text, full)
                 yield BrainDone(full, backend, False, True)
                 return
 
@@ -438,7 +462,7 @@ class Agent:
 
                 if cancel is not None and cancel.is_set():
                     return
-                self._remember(text, full)
+                self._remember(user_text, full)
                 yield BrainDone(full, "local", switched, True)
                 return
 
@@ -448,7 +472,7 @@ class Agent:
         log.error("all brains failed: %s", message)
         self._fail(message)
         canned = personality.random_line("cant_think")
-        self._remember(text, canned)
+        self._remember(user_text, canned)
         yield BrainStart("none", False)
         yield BrainText(canned)
         yield BrainDone(canned, "none", False, True)
@@ -472,6 +496,51 @@ class Agent:
 
     # ------------------------------------------------------------------ internals
 
+    def _prepare_turn(self, text: str) -> tuple[str, str | None]:
+        """Run an explicit tool command before the model chain.
+
+        Returns ``(prompt, direct_reply)``. When ``direct_reply`` is set the
+        model is skipped entirely. A web search returns no direct reply; its
+        results are appended to the prompt so either Gemini or Ollama can use
+        them.
+        """
+        call = self._parse_tool_command(text)
+        if call is None:
+            return text, None
+
+        name = str(getattr(call, "name", "") or "")
+        args = dict(getattr(call, "args", {}) or {})
+        if name not in {"open_app", "open_url", "search_web"}:
+            return text, None
+
+        result = self._dispatch(name, args)
+        if name in {"open_app", "open_url"}:
+            return text, result
+        if result in personality.LINES["tool_failed"]:
+            return text, result
+        return self._with_search_context(text, result), None
+
+    def _parse_tool_command(self, text: str):
+        registry = self._load_registry()
+        parser = getattr(registry, "parse_command", None) if registry else None
+        if not callable(parser):
+            return None
+        try:
+            return parser(text)
+        except Exception:
+            log.exception("could not parse tool command")
+            return None
+
+    @staticmethod
+    def _with_search_context(text: str, results: str) -> str:
+        return (
+            f"{text}\n\n"
+            "A web search tool returned these results:\n"
+            f"{results}\n\n"
+            "Answer the user's request using the results. Keep it short and "
+            "spoken. If the results do not answer the question, say so plainly."
+        )
+
     def _finish(self, user_text: str, reply: BrainReply) -> BrainReply:
         final = (reply.text or "").strip() or personality.random_line("cant_think")
         self._remember(user_text, final)
@@ -490,7 +559,7 @@ class Agent:
         client = self._get_client(genai, types)
 
         contents = self._build_contents(types, text)
-        config = self._generation_config(types, include_tools=True)
+        config = self._generation_config(types, include_tools=True, model=model)
 
         response = client.models.generate_content(
             model=model,
@@ -510,8 +579,6 @@ class Agent:
             for call in calls:
                 args = dict(call.args or {})
                 result = self._dispatch(call.name, args)
-                if self.bus is not None:
-                    self.bus.tool_invoked.emit(call.name, args)
                 parts.append(
                     types.Part.from_function_response(
                         name=call.name,
@@ -531,25 +598,41 @@ class Agent:
             raise AgentError(f"{model} returned no text")
         return reply
 
-    def _generation_config(self, types, *, include_tools: bool):
+    def _generation_config(
+        self,
+        types,
+        *,
+        include_tools: bool,
+        model: str | None = None,
+    ):
         """Build Gemini config without the sampling fields 3.x rejects."""
         config_kwargs = {"system_instruction": personality.system_prompt()}
         if include_tools:
             tools = self._build_tools(types)
             if tools:
                 config_kwargs["tools"] = tools
-        if self.config.thinking_budget is not None:
+
+        budget = self.config.thinking_budget
+        model_name = (model or self.config.model or "").lower()
+        # Gemini 3.5 Flash Lite rejects thinking_budget=0 with
+        # 400 INVALID_ARGUMENT. Omitting the field uses its default behavior.
+        if budget is not None and "flash-lite" not in model_name:
             config_kwargs["thinking_config"] = types.ThinkingConfig(
-                thinking_budget=self.config.thinking_budget
+                thinking_budget=budget
             )
         return types.GenerateContentConfig(**config_kwargs)
 
     def _iter_gemini_text(self, text: str, model: str, cancel=None):
-        """Yield Gemini text chunks. Tools are intentionally not used in M3."""
+        """Yield Gemini text chunks.
+
+        Explicit tool commands are handled by :meth:`_prepare_turn` before this
+        method runs. Function calling stays off in this streaming path because
+        Gemini's streaming API does not reliably deliver function calls here.
+        """
         genai, types = self._import_genai()
         client = self._get_client(genai, types)
         contents = self._build_contents(types, text)
-        config = self._generation_config(types, include_tools=False)
+        config = self._generation_config(types, include_tools=False, model=model)
 
         response = client.models.generate_content_stream(
             model=model,
@@ -669,6 +752,11 @@ class Agent:
         registry = self._load_registry()
         if registry is None or not hasattr(registry, "dispatch"):
             return personality.random_line("tool_failed")
+        if self.bus is not None:
+            try:
+                self.bus.tool_used(name, args)
+            except Exception:
+                log.exception("could not publish tool invocation")
         try:
             return str(registry.dispatch(name, args))
         except Exception:

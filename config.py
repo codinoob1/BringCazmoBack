@@ -60,7 +60,7 @@ def _bool(name: str, default: bool) -> bool:
 GEMINI_API_KEY = _env( "GEMINI_CAZMO_API")
 Cazmo_API = GEMINI_API_KEY
 
-GEMINI_MODEL = _env("GEMINI_MODEL", default="gemini-3.8-flash")
+GEMINI_MODEL = _env("GEMINI_MODEL", default="gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = _env("GEMINI_FALLBACK_MODEL", default="gemini-3.6-flash")
 # Gemini rejects a manually supplied deadline below 10 s, even though the
 # fallback chain only needs a short per-model attempt.
@@ -86,7 +86,7 @@ AUDIO_DRAIN_S = _float("AUDIO_DRAIN_S", 0.4)
 GEMINI_COOLDOWN_S = _float("GEMINI_COOLDOWN_S", 60.0)
 
 # Names kept for the agent module and for existing local code.
-DEFAULT_MODEL = GEMINI_MODEL or "gemini-3.8-flash" or "gemini-3.5-flash-lite"
+DEFAULT_MODEL = GEMINI_MODEL or "gemini-3.5-flash-lite"
 DEFAULT_HISTORY_TURNS = HISTORY_TURNS
 DEFAULT_MAX_TOOL_ROUNDS = MAX_TOOL_ROUNDS
 

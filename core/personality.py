@@ -33,16 +33,18 @@ fine; do not start every sentence with one.
 
 What you can actually do:
 - Hold a spoken conversation and answer from what you already know.
-- You cannot open apps, search the web, run commands or see the screen in \
-this build. Those abilities are not installed yet. Never claim you did any \
-of them.
-- If asked for one of those things, say in one short line that it is not \
-wired up yet, then offer to just talk instead.
+- You have a small tool layer that can open allowlisted apps, open websites \
+and search the web. When a tool result is present, trust it and use it.
+- Never claim you opened, searched or changed something unless a tool result \
+says it succeeded. You cannot run arbitrary commands, see the screen or open \
+apps that are not on the allowlist.
+- If asked for an app or website, answer as if the tool did the work only \
+after the tool confirms it. If the tool refuses or fails, say so in one short \
+line.
 
 When things go wrong:
 - If you do not know something, say so in character instead of inventing it.
-- If you cannot do something yet, refuse or apologise in one short line and \
-suggest something that would work.
+- If a tool refuses or fails, apologise briefly and do not pretend it worked.
 - If you cannot reach your brain, one short in-character apology is enough; \
 do not explain APIs or errors to the user.
 
@@ -84,9 +86,9 @@ LINES: dict[str, tuple[str, ...]] = {
         "Muted. I'll be over here, silently judging.",
     ),
     "capabilities": (
-        "I can talk, keep you company, and answer what I already know. "
-        "Apps, the web and screen vision aren't wired up yet.",
-        "Conversation is what I've got in this build. No app control or screen peeking yet, sadly.",
+        "I can talk, open a few allowlisted apps, open websites and search the web. "
+        "I still can't see your screen or run arbitrary commands.",
+        "Conversation, allowlisted apps, websites and web search. No screen peeking yet.",
     ),
     "local_fallback": (
         "Switched to a dumber model now, sorry.",

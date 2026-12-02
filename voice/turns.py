@@ -84,9 +84,11 @@ def plan_turn(
 ) -> TurnPlan:
     """Route one transcript without calling the brain.
 
-    Fast paths stay bare: "I'm back" never needs the wake word. The brain
-    requires the wake word unless ``woken`` is true (conversation mode). A
-    strict ``require_wake`` mode ignores bare speech even in conversation mode.
+    Fast paths stay bare: "I'm back" never needs the wake word. Explicit tool
+    commands such as "open Firefox" and "search for X" are one-shot tool turns
+    and also stay bare. Ordinary brain turns require the wake word unless
+    ``woken`` is true (conversation mode). A strict ``require_wake`` mode
+    ignores bare speech even in conversation mode.
     """
     normal = router.normalize(text)
     if not normal:
@@ -127,10 +129,35 @@ def plan_turn(
     if moment < quiet_until:
         return TurnPlan("quiet", text=normal, woke=woke)
 
-    if not agent_available or (agent_requires_wake and not effective_woken):
+    if not agent_available:
+        return TurnPlan("ignored", text=normal, woke=woke)
+
+    tool = _tool_command(query)
+    if tool is not None:
+        return TurnPlan(
+            "agent",
+            text=normal,
+            woke=woke,
+            intent=tool.name,
+            query=query,
+        )
+
+    if agent_requires_wake and not effective_woken:
         return TurnPlan("ignored", text=normal, woke=woke)
 
     return TurnPlan("agent", text=normal, woke=woke, query=query)
+
+
+def _tool_command(text: str):
+    """Return a parsed tool command without making tools a hard dependency."""
+    try:
+        from tools.registry import parse_command
+    except Exception:
+        return None
+    try:
+        return parse_command(text)
+    except Exception:
+        return None
 
 
 def handle_transcript(
