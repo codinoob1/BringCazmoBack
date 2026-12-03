@@ -22,12 +22,18 @@ def test_explicit_tool_commands_stay_bare():
     open_plan = plan_turn("open Firefox")
     assert open_plan.status == "agent"
     assert open_plan.query == "open firefox"
-    assert open_plan.intent == "open_app"
+    assert open_plan.intent == "command"
 
     search_plan = plan_turn("search for pasta")
     assert search_plan.status == "agent"
     assert search_plan.query == "search for pasta"
-    assert search_plan.intent == "search_web"
+    assert search_plan.intent == "command"
+
+
+def test_multi_command_stays_bare():
+    plan = plan_turn("open Firefox and search for cats")
+    assert plan.status == "agent"
+    assert plan.query == "open firefox and search for cats"
 
 
 def test_bare_speech_reaches_the_agent_in_conversation_mode():

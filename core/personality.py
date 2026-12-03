@@ -79,6 +79,7 @@ LINES: dict[str, tuple[str, ...]] = {
         "Going dark. Wake me if something interesting happens.",
         "Sleep mode. Try not to do anything too clever without me.",
         "Fine, I'll rest my eyes. Metaphorically.",
+        "Don't fuck you do anything too clever while I'm asleep. I won't be watching.",
     ),
     "quiet_ack": (
         "Quiet it is.",

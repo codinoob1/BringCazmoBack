@@ -1,10 +1,10 @@
 """Web tools for Cazmo.
 
 ``open_url`` launches a browser, and ``search_web`` uses free HTML search
-pages so the local Ollama model can search without an API key.  DuckDuckGo is
-tried first, then Bing and Mwmbl if a provider blocks or returns nothing.  The
-result is a compact text block that can be placed directly in a model prompt.
-No shell commands are used here.
+pages so the local Ollama model can search without an API key. DuckDuckGo is
+tried first, then Mwmbl if it blocks or returns nothing. The result is a
+compact text block that can be placed directly in a model prompt. No shell
+commands are used here.
 """
 
 from __future__ import annotations
@@ -23,9 +23,7 @@ from html.parser import HTMLParser
 log = logging.getLogger(__name__)
 
 SEARCH_URL = "https://html.duckduckgo.com/html/"
-BING_URL = "https://www.bing.com/search"
 MWMBL_URL = "https://mwmbl.org/"
-GOOGLE_URL = "https://www.google.com/search"
 SEARCH_TIMEOUT_S = 10.0
 SEARCH_RESULT_LIMIT = 5
 USER_AGENT = (
@@ -43,7 +41,7 @@ class WebToolError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
-    """One DuckDuckGo result."""
+    """One web search result."""
 
     title: str
     url: str
@@ -99,7 +97,7 @@ def search_web(
     fetch: Callable[[str, float], str] | None = None,
     timeout: float = SEARCH_TIMEOUT_S,
 ) -> str:
-    """Search DuckDuckGo and return a prompt-ready result block."""
+    """Search the web and return a prompt-ready result block."""
     results = search_web_results(
         query,
         limit=limit,
@@ -128,11 +126,6 @@ def search_web_results(
             "DuckDuckGo",
             f"{SEARCH_URL}?q={encoded}",
             parse_search_html,
-        ),
-        (
-            "Bing",
-            f"{BING_URL}?q={encoded}&setlang=en&cc=us",
-            parse_bing_html,
         ),
         (
             "Mwmbl",
@@ -168,35 +161,6 @@ def parse_search_html(raw: str) -> list[SearchResult]:
     except Exception as exc:
         raise WebToolError(f"could not parse the search page: {exc}") from exc
     return parser.results
-
-
-def parse_bing_html(raw: str) -> list[SearchResult]:
-    """Parse Bing's organic result blocks."""
-    body = raw or ""
-    starts = [match.start() for match in re.finditer(r'<li[^>]+class="[^"]*b_algo', body)]
-    results: list[SearchResult] = []
-    for index, start in enumerate(starts):
-        end = starts[index + 1] if index + 1 < len(starts) else len(body)
-        block = body[start:end]
-        title_match = re.search(
-            r"<h2[^>]*>.*?<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>",
-            block,
-            re.IGNORECASE | re.DOTALL,
-        )
-        if title_match is None:
-            continue
-
-        url = _unwrap_bing_url(title_match.group(1))
-        title = _strip_tags(title_match.group(2))
-        snippet_match = re.search(
-            r"<p[^>]*>(.*?)</p>",
-            block,
-            re.IGNORECASE | re.DOTALL,
-        )
-        snippet = _strip_tags(snippet_match.group(1)) if snippet_match else ""
-        if title and url:
-            results.append(SearchResult(title, url, snippet))
-    return results
 
 
 def parse_mwmbl_html(raw: str) -> list[SearchResult]:
@@ -345,6 +309,10 @@ def _unwrap_duckduckgo_url(href: str) -> str:
         if redirect:
             return urllib.parse.unquote(redirect)
     return target
+
+
+def _strip_tags(value: str) -> str:
+    return _clean_text(re.sub(r"<[^>]+>", " ", value or ""))
 
 
 def _clean_text(text: str) -> str:

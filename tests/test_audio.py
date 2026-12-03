@@ -10,6 +10,7 @@ from voice.audio import (
     AudioFailure,
     SpeechStarted,
     UtteranceReady,
+    calibrate,
 )
 
 
@@ -86,3 +87,15 @@ def test_capture_reports_microphone_failure():
     failures = [event for event in events if isinstance(event, AudioFailure)]
     assert failures
     assert "mic gone" in failures[0].message
+
+
+def test_calibration_uses_a_higher_floor_and_scales_with_room_noise():
+    class ConstantMic:
+        def __init__(self, level):
+            self.block = np.full(BLOCK, level, dtype=np.float32)
+
+        def read(self):
+            return self.block
+
+    assert calibrate(ConstantMic(0.001)) == 0.015
+    assert abs(calibrate(ConstantMic(0.02)) - 0.05) < 1e-6

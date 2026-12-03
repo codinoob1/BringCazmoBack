@@ -138,7 +138,7 @@ def plan_turn(
             "agent",
             text=normal,
             woke=woke,
-            intent=tool.name,
+            intent="command",
             query=query,
         )
 
@@ -149,13 +149,13 @@ def plan_turn(
 
 
 def _tool_command(text: str):
-    """Return a parsed tool command without making tools a hard dependency."""
+    """Return a parsed command without making tools a hard dependency."""
     try:
-        from tools.registry import parse_command
+        from tools.commands import parse
     except Exception:
         return None
     try:
-        return parse_command(text)
+        return parse(text)
     except Exception:
         return None
 
