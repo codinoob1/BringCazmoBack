@@ -28,7 +28,7 @@ log = logging.getLogger("cazmo.audio")
 
 SAMPLE_RATE = 16000
 BLOCK = 480  # 30 ms at 16 kHz
-DEFAULT_THRESHOLD = 0.008
+DEFAULT_THRESHOLD = 0.015
 NOISE_FACTOR = 2.5
 MIN_UTTERANCE_S = 0.02
 

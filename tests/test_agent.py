@@ -215,28 +215,24 @@ def test_tool_dispatch_degrades_without_a_registry():
 
 
 def test_ask_runs_an_explicit_tool_without_a_model():
-    class Call:
-        name = "open_app"
-        args = {"name": "firefox"}
+    from tools import apps
+    from tools.apps import ToolResult
 
-    class Registry:
-        def parse_command(self, text):
-            return Call()
+    original_open_app = apps.open_app
+    apps.open_app = lambda name: ToolResult(True, "Opening Firefox.")
+    try:
+        agent = Agent(
+            config=AgentConfig(
+                api_key="test-key",
+                fallback_model=None,
+                local_enabled=False,
+            )
+        )
+        agent._ask_gemini = fail  # type: ignore[method-assign]
 
-        def dispatch(self, name, args):
-            return "Opening Firefox."
-
-    agent = Agent(
-        config=AgentConfig(
-            api_key="test-key",
-            fallback_model=None,
-            local_enabled=False,
-        ),
-        registry=Registry(),
-    )
-    agent._ask_gemini = fail  # type: ignore[method-assign]
-
-    reply = agent.ask("open firefox")
+        reply = agent.ask("open firefox")
+    finally:
+        apps.open_app = original_open_app
 
     assert reply.text == "Opening Firefox."
     assert reply.backend == "tool"

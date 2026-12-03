@@ -166,41 +166,38 @@ class FakeToolBus:
 
 
 class FakeToolRegistry:
-    def __init__(self, call, result):
-        self.call = call
+    def __init__(self, result):
         self.result = result
         self.dispatched = []
-
-    def parse_command(self, text):
-        return self.call
 
     def dispatch(self, name, args):
         self.dispatched.append((name, dict(args)))
         return self.result
 
 
-class FakeToolCall:
-    def __init__(self, name, args):
-        self.name = name
-        self.args = args
-
-
 def test_explicit_app_command_skips_the_model():
-    bus = FakeToolBus()
-    tool = FakeToolCall("open_app", {"name": "firefox"})
-    registry = FakeToolRegistry(tool, "Opening Firefox.")
-    agent = Agent(
-        config=AgentConfig(api_key="test-key", fallback_model=None, local_enabled=False),
-        bus=bus,
-        db=FakeDb(),
-        registry=registry,
-    )
-    model_calls = []
-    agent._iter_gemini_text = lambda *args, **kwargs: (
-        model_calls.append(args) or iter(())
-    )
+    from tools import apps
+    from tools.apps import ToolResult
 
-    events = list(agent.stream("open firefox"))
+    bus = FakeToolBus()
+    registry = FakeToolRegistry("should not dispatch")
+    original_open_app = apps.open_app
+    apps.open_app = lambda name: ToolResult(True, "Opening Firefox.")
+    try:
+        agent = Agent(
+            config=AgentConfig(api_key="test-key", fallback_model=None, local_enabled=False),
+            bus=bus,
+            db=FakeDb(),
+            registry=registry,
+        )
+        model_calls = []
+        agent._iter_gemini_text = lambda *args, **kwargs: (
+            model_calls.append(args) or iter(())
+        )
+
+        events = list(agent.stream("open firefox"))
+    finally:
+        apps.open_app = original_open_app
 
     assert model_calls == []
     assert isinstance(events[0], BrainStart)
@@ -213,10 +210,45 @@ def test_explicit_app_command_skips_the_model():
     assert bus.tools == [("open_app", {"name": "firefox"})]
 
 
+def test_open_and_search_runs_both_halves():
+    from tools import apps
+    from tools.apps import ToolResult
+
+    bus = FakeToolBus()
+    registry = FakeToolRegistry('Web results for "cats":\n1. A cat picture.')
+    original_open_app = apps.open_app
+    apps.open_app = lambda name: ToolResult(True, "Opening Firefox.")
+    try:
+        agent = Agent(
+            config=AgentConfig(api_key="test-key", fallback_model=None, local_enabled=False),
+            bus=bus,
+            db=FakeDb(),
+            registry=registry,
+        )
+        prompts = []
+
+        def fake_gemini(text, model, cancel=None):
+            prompts.append(text)
+            yield "Here is a cat."
+
+        agent._iter_gemini_text = fake_gemini
+
+        events = list(agent.stream("open firefox and search for cats"))
+    finally:
+        apps.open_app = original_open_app
+
+    assert "A web search tool returned these results" in prompts[0]
+    assert "Already completed for the user: Opening Firefox." in prompts[0]
+    assert events[-1].text == "Here is a cat."
+    assert bus.tools == [
+        ("open_app", {"name": "firefox"}),
+        ("search_web", {"query": "cats"}),
+    ]
+
+
 def test_search_results_are_injected_into_the_gemini_prompt():
     bus = FakeToolBus()
-    tool = FakeToolCall("search_web", {"query": "pasta"})
-    registry = FakeToolRegistry(tool, 'Web results for "pasta":\n1. A recipe.')
+    registry = FakeToolRegistry('Web results for "pasta":\n1. A recipe.')
     agent = Agent(
         config=AgentConfig(api_key="test-key", fallback_model=None, local_enabled=False),
         bus=bus,
@@ -242,8 +274,7 @@ def test_search_results_are_injected_into_the_gemini_prompt():
 
 def test_search_results_are_injected_into_the_local_prompt():
     bus = FakeToolBus()
-    tool = FakeToolCall("search_web", {"query": "pasta"})
-    registry = FakeToolRegistry(tool, 'Web results for "pasta":\n1. A recipe.')
+    registry = FakeToolRegistry('Web results for "pasta":\n1. A recipe.')
     agent = Agent(
         config=AgentConfig(
             api_key="test-key",

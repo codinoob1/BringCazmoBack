@@ -497,36 +497,57 @@ class Agent:
     # ------------------------------------------------------------------ internals
 
     def _prepare_turn(self, text: str) -> tuple[str, str | None]:
-        """Run an explicit tool command before the model chain.
+        """Run explicit app and URL commands before the model chain.
 
-        Returns ``(prompt, direct_reply)``. When ``direct_reply`` is set the
-        model is skipped entirely. A web search returns no direct reply; its
-        results are appended to the prompt so either Gemini or Ollama can use
-        them.
+        Plain searches are left in the prompt so Gemini or Ollama can answer
+        from real web results. Site-specific searches, such as "search cats on
+        YouTube", are opened directly in the browser.
         """
-        call = self._parse_tool_command(text)
-        if call is None:
+        parsed = self._parse_tool_command(text)
+        if parsed is None:
             return text, None
+        if getattr(parsed, "needs", None) == "search":
+            return text, parsed.reply or "Search for what?"
 
-        name = str(getattr(call, "name", "") or "")
-        args = dict(getattr(call, "args", {}) or {})
-        if name not in {"open_app", "open_url", "search_web"}:
-            return text, None
+        from tools.commands import run_actions
 
-        result = self._dispatch(name, args)
-        if name in {"open_app", "open_url"}:
-            return text, result
-        if result in personality.LINES["tool_failed"]:
-            return text, result
-        return self._with_search_context(text, result), None
+        messages, searches = run_actions(parsed.actions)
+        for action in parsed.actions:
+            if action.kind == "app":
+                self._publish_tool("open_app", {"name": action.target})
+            elif action.kind == "url":
+                self._publish_tool("open_url", {"url": action.target})
+
+        if searches:
+            blocks = []
+            for action in searches:
+                result = self._dispatch("search_web", {"query": action.target})
+                if result in personality.LINES["tool_failed"]:
+                    messages += (result,)
+                else:
+                    blocks.append(result)
+
+            if not blocks:
+                if messages:
+                    return text, " ".join(messages)
+                return text, personality.random_line("tool_failed")
+
+            prompt = self._with_search_context(text, "\n\n".join(blocks))
+            if messages:
+                prompt += "\n\nAlready completed for the user: " + " ".join(messages)
+            return prompt, None
+
+        if messages:
+            return text, " ".join(messages)
+        return text, None
 
     def _parse_tool_command(self, text: str):
-        registry = self._load_registry()
-        parser = getattr(registry, "parse_command", None) if registry else None
-        if not callable(parser):
+        try:
+            from tools.commands import parse
+        except Exception:
             return None
         try:
-            return parser(text)
+            return parse(text)
         except Exception:
             log.exception("could not parse tool command")
             return None
@@ -752,16 +773,20 @@ class Agent:
         registry = self._load_registry()
         if registry is None or not hasattr(registry, "dispatch"):
             return personality.random_line("tool_failed")
-        if self.bus is not None:
-            try:
-                self.bus.tool_used(name, args)
-            except Exception:
-                log.exception("could not publish tool invocation")
+        self._publish_tool(name, args)
         try:
             return str(registry.dispatch(name, args))
         except Exception:
             log.exception("tool %s failed", name)
             return personality.random_line("tool_failed")
+
+    def _publish_tool(self, name: str, args: dict) -> None:
+        if self.bus is None:
+            return
+        try:
+            self.bus.tool_used(name, args)
+        except Exception:
+            log.exception("could not publish tool invocation")
 
     @staticmethod
     def _function_calls(response) -> list:
