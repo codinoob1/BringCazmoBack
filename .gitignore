@@ -1,2 +1,10 @@
 env.env
 CazmoDB
+
+# Cazmo's personal SQLite data
+DB/Cazmo.db
+DB/Cazmo.db-wal
+DB/Cazmo.db-shm
+Cazmo.db
+Cazmo.db-wal
+Cazmo.db-shm

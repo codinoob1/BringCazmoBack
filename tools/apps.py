@@ -41,6 +41,11 @@ AllowedApps: dict[str, dict[str, list[str]]] = {
         "Linux": ["code"],
         "Darwin": ["Visual Studio Code"],
     },
+    "calude":{
+        "Windows": [r"C:\Program Files\Calude\Calude.exe"],
+        "Linux": ["calude"],
+        "Darwin": ["Calude"],
+    }
 }
 
 # Spoken names, not command names.
@@ -48,6 +53,7 @@ DISPLAY_NAMES: dict[str, str] = {
     "terminal": "the terminal",
     "firefox": "Firefox",
     "vs code": "VS Code",
+    "calude": "Calude", 
 }
 
 # What a person (or Whisper) is likely to say -> canonical app name.
@@ -70,6 +76,10 @@ APP_ALIASES: dict[str, str] = {
     "visual studio code": "vs code",
     "codium": "vs code",
     "vscodium": "vs code",
+    "Ai":"calude",
+    "calude":"calude",
+    "spotify":"spotify",
+    "music":"spotify",
 }
 
 # Linux commands in preference order; the first one found on PATH wins. The
@@ -95,6 +105,15 @@ _LINUX_CANDIDATES: dict[str, tuple[list[str], ...]] = {
         ["codium"],
         ["flatpak", "run", "com.visualstudio.code"],
     ),
+    "calude": (
+        ["calude"],
+        ["flatpak", "run", "com.calude.calude"],
+    ),
+    "spotify": (
+        ["spotify"],
+        ["flatpak", "run", "com.spotify.Client"],
+        ["snap", "run", "spotify"], 
+    ),
 }
 
 # ``open -a`` takes the .app display name, not the binary name.
@@ -102,6 +121,8 @@ _MAC_APP_NAMES: dict[str, str] = {
     "terminal": "Terminal",
     "firefox": "Firefox",
     "vs code": "Visual Studio Code",
+    "calude": "Calude",
+    "spotify": "Spotify",
 }
 
 # Fuzzy matching keeps STT slips such as "fire foz" working, while staying
