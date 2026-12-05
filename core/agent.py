@@ -22,6 +22,7 @@ import os
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from DB.database import get_db ,Event
 
 import config as config_module
 from config import (
@@ -47,7 +48,7 @@ log = logging.getLogger(__name__)
 
 # The Gemini API rejects a manually supplied deadline below 10 seconds.
 MIN_GEMINI_TIMEOUT_S = 10.0
-
+past = get_db().history_messages(9)
 
 class AgentError(RuntimeError):
     """A recoverable brain failure."""
@@ -325,7 +326,12 @@ class Agent:
                 log.info("local %s answered (announce switch: %s)", self.config.ollama_model, switched)
                 return self._finish(user_text, BrainReply(reply, "local", switched))
 
-        # 4. Canned line.
+
+
+        # 4. Add to Database :- 
+        get_db().add_exchange(text,reply,source="gemini")
+        get_db().add_exchange(text,reply,source="local")
+        # 5. Canned line.
         message = "; ".join(failures) or "no brain configured"
         log.error("all brains failed: %s", message)
         self._fail(message)
